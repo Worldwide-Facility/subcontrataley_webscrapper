@@ -50,6 +50,17 @@ WHERE {_FILTRO_ASISTENCIA}
 GROUP BY 1
 """
 
+# Marcas desde una fecha piso global; el piso por-RUT se aplica en Python.
+SQL_MARCAS_DESDE = f"""
+SELECT
+  REGEXP_REPLACE(TRIM(CAST(rutasi AS STRING)), r'[^0-9]', '') AS rut,
+  DATE(dia) AS dia
+FROM `{TABLE_ASISTENCIA}`
+WHERE {_FILTRO_ASISTENCIA}
+  AND DATE(dia) >= @desde
+  AND REGEXP_REPLACE(TRIM(CAST(rutasi AS STRING)), r'[^0-9]', '') IN UNNEST(@ruts)
+"""
+
 
 def consultar_dias_trabajados(
     *,
@@ -133,3 +144,56 @@ def corte_ingreso_faena(*, hoy: date | None = None, meses: int = 1) -> date:
 
     base = hoy or date.today()
     return base - relativedelta(months=int(meses))
+
+
+def consultar_primera_asistencia_desde_contrato(
+    *,
+    ruts: list[str],
+    fecha_inicio_por_rut: dict[str, date],
+) -> dict[str, date]:
+    """
+    RUT → primera marca de asistencia con DATE(dia) >= fecha inicio de contrato.
+
+    Si un RUT no tiene ``fecha_inicio_por_rut``, se usa el mínimo de las fechas
+    conocidas (piso global de la query); luego se filtra en Python.
+    """
+    cuerpos = sorted({rut_cuerpo(r) for r in ruts if rut_cuerpo(r)})
+    if not cuerpos:
+        return {}
+    fechas = [fecha_inicio_por_rut[r] for r in cuerpos if r in fecha_inicio_por_rut]
+    if not fechas:
+        # Sin fechas de contrato: no hay piso → devolver vacío (caller usará fallback)
+        return {}
+    desde = min(fechas)
+    client = _cliente()
+    job_config = bigquery.QueryJobConfig(
+        query_parameters=[
+            bigquery.ScalarQueryParameter("desde", "DATE", desde),
+            bigquery.ArrayQueryParameter("ruts", "STRING", cuerpos),
+        ]
+    )
+    logger.info(
+        "BQ asistencia: primera marca ≥ inicio contrato (piso=%s, %s RUTs)",
+        desde.isoformat(),
+        len(cuerpos),
+    )
+    rows = client.query(SQL_MARCAS_DESDE, job_config=job_config).result()
+    mejores: dict[str, date] = {}
+    for r in rows:
+        cuerpo = rut_cuerpo(r["rut"] or "")
+        if not cuerpo:
+            continue
+        d = r["dia"]
+        if d is None:
+            continue
+        dia = d if isinstance(d, date) else date.fromisoformat(str(d)[:10])
+        inicio = fecha_inicio_por_rut.get(cuerpo)
+        if inicio is not None and dia < inicio:
+            continue
+        prev = mejores.get(cuerpo)
+        if prev is None or dia < prev:
+            mejores[cuerpo] = dia
+    logger.info(
+        "BQ asistencia: %s RUTs con marca ≥ inicio contrato", len(mejores)
+    )
+    return mejores

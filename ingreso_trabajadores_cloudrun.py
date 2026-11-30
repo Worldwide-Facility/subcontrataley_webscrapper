@@ -16,9 +16,18 @@ Opcionales:
   INGRESO_CARGA_TIMEOUT=600
   DOWNLOAD_DIR / DEBUG_DIR
   CHROME_BIN / CHROMEDRIVER_PATH (Dockerfile)
+  INGRESO_RUTS=12345678-9,87654321   # modo on-demand (solo esos RUTs)
+  INGRESO_IGNORAR_CONTRATO=true      # on-demand: no exigir contrato firmado
+  INGRESO_MODO=manual                # job manual: exige INGRESO_RUTS
+  DRY_RUN=true                       # rellena local; no sube/valida/confirma
+
+Jobs:
+  subcontrataley-ingreso-trabajadores        → programado (sin INGRESO_RUTS)
+  subcontrataley-ingreso-trabajadores-manual → on-demand (INGRESO_MODO=manual)
 
 Local headless:
   HEADLESS=true python ingreso_trabajadores_cloudrun.py
+  INGRESO_RUTS=12345678-9 DRY_RUN=true HEADLESS=true python ingreso_trabajadores_cloudrun.py
 """
 
 from __future__ import annotations
@@ -31,6 +40,7 @@ from browser import iniciar_navegador, screenshot
 from config import DRY_RUN, DOWNLOAD_DIR, HEADLESS, IS_CLOUD_RUN, mascarar, require_credentials
 from errores_operativos import registrar_fallo
 from flows.pipeline_ingreso_trabajadores import ejecutar
+from ingreso_on_demand import es_modo_manual, exigir_ruts_si_manual, parse_ingreso_ruts
 
 logging.basicConfig(
     level=logging.INFO,
@@ -42,11 +52,21 @@ logger = logging.getLogger(__name__)
 
 def main() -> int:
     logger.info(
-        "=== Ingreso trabajadores Cloud Run | headless=%s cloud=%s downloads=%s ===",
+        "=== Ingreso trabajadores Cloud Run | headless=%s cloud=%s downloads=%s "
+        "modo=%s ===",
         HEADLESS,
         IS_CLOUD_RUN,
         DOWNLOAD_DIR,
+        "manual" if es_modo_manual() else "auto",
     )
+    try:
+        ruts = exigir_ruts_si_manual(parse_ingreso_ruts())
+    except ValueError as exc:
+        logger.error("%s", exc)
+        return 2
+    if ruts:
+        logger.info("INGRESO_RUTS on-demand: %s RUT(s)", len(ruts))
+
     user, _ = require_credentials()
     logger.info("DRY_RUN=%s (true = no sube archivos ni confirma cargas)", DRY_RUN)
     logger.info("Usuario portal: %s", mascarar(user))

@@ -66,6 +66,38 @@ deploy_job() {
 
 deploy_job "subcontrataley-libro-asistencia" "libro_asistencia_cloudrun.py"
 deploy_job "subcontrataley-ingreso-trabajadores" "ingreso_trabajadores_cloudrun.py"
+
+# Ingreso on-demand (manual, sin scheduler). INGRESO_MODO=manual exige INGRESO_RUTS.
+echo "🔧 Desplegando job: subcontrataley-ingreso-trabajadores-manual → ingreso_trabajadores_cloudrun.py"
+ENV_MANUAL="${ENV_BASE},INGRESO_MODO=manual"
+if gcloud run jobs update "subcontrataley-ingreso-trabajadores-manual" \
+    --image="${IMAGE}" \
+    --region="${REGION}" \
+    --update-env-vars="${ENV_MANUAL}" \
+    --service-account="${SERVICE_ACCOUNT}" \
+    --task-timeout=3600 \
+    --memory=4Gi \
+    --cpu=2 \
+    --max-retries=0 \
+    --command=python \
+    --args="ingreso_trabajadores_cloudrun.py" 2>/dev/null; then
+    echo "✅ Job subcontrataley-ingreso-trabajadores-manual actualizado"
+else
+    echo "📝 Creando nuevo job subcontrataley-ingreso-trabajadores-manual..."
+    gcloud run jobs create "subcontrataley-ingreso-trabajadores-manual" \
+        --image="${IMAGE}" \
+        --region="${REGION}" \
+        --set-env-vars="${ENV_MANUAL}" \
+        --service-account="${SERVICE_ACCOUNT}" \
+        --task-timeout=3600 \
+        --memory=4Gi \
+        --cpu=2 \
+        --max-retries=0 \
+        --command=python \
+        --args="ingreso_trabajadores_cloudrun.py"
+    echo "✅ Job subcontrataley-ingreso-trabajadores-manual creado"
+fi
+
 deploy_job "subcontrataley-liquidaciones" "liquidaciones_cloudrun.py"
 deploy_job "subcontrataley-pagos-afp-afc" "pagos_afp_afc_cloudrun.py"
 deploy_job "subcontrataley-pagos-isapre-fonasa" "pagos_isapre_fonasa_cloudrun.py"
@@ -113,6 +145,8 @@ echo "  gcloud run jobs update subcontrataley-libro-asistencia --region=${REGION
 echo "    --update-env-vars=\"SUBCONTRATALEY_USERNAME=...,SUBCONTRATALEY_PASSWORD=...\""
 echo "  gcloud run jobs update subcontrataley-ingreso-trabajadores --region=${REGION} \\"
 echo "    --update-env-vars=\"SUBCONTRATALEY_USERNAME=...,SUBCONTRATALEY_PASSWORD=...,TOKEN_CR_CONTRATOS=...\""
+echo "  gcloud run jobs update subcontrataley-ingreso-trabajadores-manual --region=${REGION} \\"
+echo "    --update-env-vars=\"SUBCONTRATALEY_USERNAME=...,SUBCONTRATALEY_PASSWORD=...,TOKEN_CR_CONTRATOS=...,INGRESO_MODO=manual\""
 echo "  # documentos-trabajador (solo si DEPLOY_DOCUMENTOS_TRABAJADOR=true):"
 echo "  gcloud run jobs update subcontrataley-documentos-trabajador --region=${REGION} \\"
 echo "    --update-env-vars=\"SUBCONTRATALEY_USERNAME=...,SUBCONTRATALEY_PASSWORD=...,DRY_RUN=true\""
@@ -120,4 +154,10 @@ echo ""
 echo "Ejecutar:"
 echo "  gcloud run jobs execute subcontrataley-libro-asistencia --region=${REGION}"
 echo "  gcloud run jobs execute subcontrataley-ingreso-trabajadores --region=${REGION}"
+echo "  # on-demand (dry-run):"
+echo "  gcloud run jobs execute subcontrataley-ingreso-trabajadores-manual --region=${REGION} \\"
+echo "    --update-env-vars=INGRESO_RUTS=12345678-9,87654321,DRY_RUN=true"
+echo "  # on-demand (real):"
+echo "  gcloud run jobs execute subcontrataley-ingreso-trabajadores-manual --region=${REGION} \\"
+echo "    --update-env-vars=INGRESO_RUTS=12345678-9,87654321,DRY_RUN=false"
 echo "  # gcloud run jobs execute subcontrataley-documentos-trabajador --region=${REGION}"

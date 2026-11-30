@@ -21,7 +21,7 @@ TABLE_EMPLEADOS = f"{PROJECT_ID}.cr_reportes.cr_reclutamiento_empleados"
 # Universo Walmart / cadenas para subcontrataley ingreso
 NOMBRES_FANTASIA_DEFAULT = ("ACUENTA", "EKONO", "LIDER", "LIDER EXPRESS")
 
-SQL_ACTIVOS = f"""
+_SELECT_EMPLEADOS = f"""
 SELECT
   CAST(rut AS STRING) AS rut,
   CAST(rut_dv AS STRING) AS rut_dv,
@@ -35,8 +35,15 @@ SELECT
   estado,
   fecha_de_ingreso
 FROM `{TABLE_EMPLEADOS}`
+"""
+
+SQL_ACTIVOS = _SELECT_EMPLEADOS + """
 WHERE estado = @estado
   AND nombre_fantasia IN UNNEST(@nombres_fantasia)
+"""
+
+SQL_POR_RUTS = _SELECT_EMPLEADOS + """
+WHERE REGEXP_REPLACE(TRIM(CAST(rut AS STRING)), r'[^0-9]', '') IN UNNEST(@ruts)
 """
 
 
@@ -80,6 +87,25 @@ def _fecha_str(v: Any) -> str | None:
     return str(v)
 
 
+def _row_a_empleado(r: Any) -> EmpleadoCR | None:
+    cuerpo = rut_cuerpo(r["rut"] or r["rut_dv"] or "")
+    if not cuerpo:
+        return None
+    return EmpleadoCR(
+        rut_cuerpo=cuerpo,
+        rut_dv=str(r["rut_dv"] or ""),
+        nombre_completo=str(r["nombre_completo"] or ""),
+        empresa=str(r["empresa"] or ""),
+        instalacion=str(r["instalacion"] or ""),
+        nombre_fantasia=str(r["nombre_fantasia"] or ""),
+        cecos=str(r["cecos"] or ""),
+        cargo=str(r["cargo"] or ""),
+        tipo_empleado=str(r["tipo_empleado"] or ""),
+        estado=str(r["estado"] or ""),
+        fecha_de_ingreso=_fecha_str(r["fecha_de_ingreso"]),
+    )
+
+
 def consultar_empleados_activos(
     *,
     nombres_fantasia: tuple[str, ...] | list[str] = NOMBRES_FANTASIA_DEFAULT,
@@ -104,24 +130,40 @@ def consultar_empleados_activos(
     out: list[EmpleadoCR] = []
     vistos: set[str] = set()
     for r in rows:
-        cuerpo = rut_cuerpo(r["rut"] or r["rut_dv"] or "")
-        if not cuerpo or cuerpo in vistos:
+        emp = _row_a_empleado(r)
+        if emp is None or emp.rut_cuerpo in vistos:
             continue
-        vistos.add(cuerpo)
-        out.append(
-            EmpleadoCR(
-                rut_cuerpo=cuerpo,
-                rut_dv=str(r["rut_dv"] or ""),
-                nombre_completo=str(r["nombre_completo"] or ""),
-                empresa=str(r["empresa"] or ""),
-                instalacion=str(r["instalacion"] or ""),
-                nombre_fantasia=str(r["nombre_fantasia"] or ""),
-                cecos=str(r["cecos"] or ""),
-                cargo=str(r["cargo"] or ""),
-                tipo_empleado=str(r["tipo_empleado"] or ""),
-                estado=str(r["estado"] or ""),
-                fecha_de_ingreso=_fecha_str(r["fecha_de_ingreso"]),
-            )
-        )
+        vistos.add(emp.rut_cuerpo)
+        out.append(emp)
     logger.info("BQ empleados: %s filas únicas por RUT", len(out))
+    return out
+
+
+def consultar_empleados_por_ruts(
+    ruts: list[str] | tuple[str, ...],
+) -> dict[str, EmpleadoCR]:
+    """
+    Empleados por cuerpo RUT (sin filtro Walmart / nombre_fantasia).
+
+    Incluye cualquier estado para poder distinguir 'no encontrado' vs 'no activo'
+    en el modo on-demand. Si hay varias filas por RUT, gana la última leída.
+    """
+    cuerpos = sorted({rut_cuerpo(r) for r in ruts if rut_cuerpo(r)})
+    if not cuerpos:
+        return {}
+    client = _cliente()
+    job_config = bigquery.QueryJobConfig(
+        query_parameters=[
+            bigquery.ArrayQueryParameter("ruts", "STRING", cuerpos),
+        ]
+    )
+    logger.info("BQ empleados por RUT: %s solicitados", len(cuerpos))
+    rows = client.query(SQL_POR_RUTS, job_config=job_config).result()
+    out: dict[str, EmpleadoCR] = {}
+    for r in rows:
+        emp = _row_a_empleado(r)
+        if emp is None:
+            continue
+        out[emp.rut_cuerpo] = emp
+    logger.info("BQ empleados por RUT: %s encontrados", len(out))
     return out

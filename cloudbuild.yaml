@@ -12,6 +12,9 @@
 #   gcloud builds submit --config=cloudbuild.yaml .
 #   gcloud run jobs execute subcontrataley-libro-asistencia --region=us-east1
 #   gcloud run jobs execute subcontrataley-ingreso-trabajadores --region=us-east1
+#   gcloud run jobs execute subcontrataley-ingreso-trabajadores-manual --region=us-east1 \
+#     --update-env-vars=INGRESO_RUTS=12345678-9,DRY_RUN=true
+#   (el job *-manual NO tiene scheduler; exige INGRESO_MODO=manual + INGRESO_RUTS)
 
 substitutions:
   _REGION: us-east1
@@ -116,6 +119,67 @@ steps:
         REGION="${_REGION}"
         IMAGE="${_IMAGE}:${SHORT_SHA}"
         ENV_VARS="${_ENV_BASE}"
+        SA="${_SA}"
+        ARGS="ingreso_trabajadores_cloudrun.py"
+
+        gcloud run jobs describe "$${JOB}" --region "$${REGION}" >/dev/null 2>&1
+        JOB_EXISTS=$$?
+
+        if [ $${JOB_EXISTS} -eq 0 ]; then
+          echo "✅ Job existe: actualizando $${JOB} (solo imagen/args; env vars existentes no se reemplazan)"
+          gcloud run jobs update "$${JOB}" \
+            --image="$${IMAGE}" \
+            --region="$${REGION}" \
+            --update-env-vars="$${ENV_VARS}" \
+            --service-account="$${SA}" \
+            --task-timeout=3600 \
+            --memory=4Gi \
+            --cpu=2 \
+            --max-retries=0 \
+            --command=python \
+            --args="$${ARGS}"
+        else
+          echo "📝 Job no existe: creando $${JOB}"
+          gcloud run jobs create "$${JOB}" \
+            --image="$${IMAGE}" \
+            --region="$${REGION}" \
+            --set-env-vars="$${ENV_VARS}" \
+            --service-account="$${SA}" \
+            --task-timeout=3600 \
+            --memory=4Gi \
+            --cpu=2 \
+            --max-retries=0 \
+            --command=python \
+            --args="$${ARGS}" || {
+            echo "⚠️ Error creando job (puede que ya exista), intentando actualizar..."
+            gcloud run jobs update "$${JOB}" \
+              --image="$${IMAGE}" \
+              --region="$${REGION}" \
+              --update-env-vars="$${ENV_VARS}" \
+              --service-account="$${SA}" \
+              --task-timeout=3600 \
+              --memory=4Gi \
+              --cpu=2 \
+              --max-retries=0 \
+              --command=python \
+              --args="$${ARGS}"
+          }
+        fi
+    waitFor: [push-sha, push-latest]
+
+  # Paso 4b: Job Ingreso on-demand (manual, sin scheduler)
+  # Misma imagen/entrypoint/secrets base; INGRESO_MODO=manual exige INGRESO_RUTS
+  # en cada execute. No crear Cloud Scheduler para este job.
+  - name: gcr.io/google.com/cloudsdktool/cloud-sdk
+    entrypoint: bash
+    args:
+      - -c
+      - |
+        set +e
+        JOB="subcontrataley-ingreso-trabajadores-manual"
+        REGION="${_REGION}"
+        IMAGE="${_IMAGE}:${SHORT_SHA}"
+        ENV_VARS="${_ENV_BASE},INGRESO_MODO=manual"
         SA="${_SA}"
         ARGS="ingreso_trabajadores_cloudrun.py"
 

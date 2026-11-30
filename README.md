@@ -33,6 +33,7 @@ Misma forma que `cargas_documentos_instalaciones_webscrapper`:
 |-----|--------|
 | `subcontrataley-libro-asistencia` | `libro_asistencia_cloudrun.py` |
 | `subcontrataley-ingreso-trabajadores` | `ingreso_trabajadores_cloudrun.py` |
+| `subcontrataley-ingreso-trabajadores-manual` | `ingreso_trabajadores_cloudrun.py` (on-demand; **sin scheduler**) |
 | `subcontrataley-liquidaciones` | `liquidaciones_cloudrun.py` |
 | `subcontrataley-pagos-afp-afc` | `pagos_afp_afc_cloudrun.py` |
 | `subcontrataley-pagos-isapre-fonasa` | `pagos_isapre_fonasa_cloudrun.py` |
@@ -76,6 +77,10 @@ gcloud run jobs update subcontrataley-libro-asistencia --region=us-east1 \
 
 gcloud run jobs update subcontrataley-ingreso-trabajadores --region=us-east1 \
   --update-env-vars="SUBCONTRATALEY_USERNAME=USER,SUBCONTRATALEY_PASSWORD=PASS,TOKEN_CR_CONTRATOS=TOKEN"
+
+# Misma credenciales en el job manual (INGRESO_MODO=manual ya lo setea cloudbuild):
+gcloud run jobs update subcontrataley-ingreso-trabajadores-manual --region=us-east1 \
+  --update-env-vars="SUBCONTRATALEY_USERNAME=USER,SUBCONTRATALEY_PASSWORD=PASS,TOKEN_CR_CONTRATOS=TOKEN,INGRESO_MODO=manual"
 ```
 
 ### Ejecutar
@@ -85,6 +90,35 @@ gcloud run jobs execute subcontrataley-libro-asistencia --region=us-east1
 gcloud run jobs execute subcontrataley-ingreso-trabajadores --region=us-east1
 gcloud run jobs execute subcontrataley-documentos-trabajador --region=us-east1
 ```
+
+### Ingreso on-demand (lista de RUTs)
+
+Job `subcontrataley-ingreso-trabajadores-manual` (misma imagen; **sin scheduler**).
+Si `INGRESO_RUTS` viene vacío con `INGRESO_MODO=manual`, el proceso aborta.
+
+Filtros en on-demand: omite RUTs ya en el listado SCL; exige `estado=Activo`;
+exige contrato firmado (salvo `INGRESO_IGNORAR_CONTRATO=true`). **No** aplica
+asistencia ≥1 día / 30d, corte faena antigua ni filtro Walmart `nombre_fantasia`.
+
+`fecha_ingreso_faena`: primera marca de asistencia ≥ fecha ingreso contrato (BQ);
+si no hay marcas, usa la fecha de ingreso BQ/CR.
+
+```bash
+# Dry-run (rellena plantilla local; no sube/valida/confirma; loguea filas)
+gcloud run jobs execute subcontrataley-ingreso-trabajadores-manual --region=us-east1 \
+  --update-env-vars=INGRESO_RUTS=12345678-9,87654321,DRY_RUN=true
+
+# Carga real
+gcloud run jobs execute subcontrataley-ingreso-trabajadores-manual --region=us-east1 \
+  --update-env-vars=INGRESO_RUTS=12345678-9,87654321,DRY_RUN=false
+
+# Opcional: no exigir contrato firmado
+gcloud run jobs execute subcontrataley-ingreso-trabajadores-manual --region=us-east1 \
+  --update-env-vars=INGRESO_RUTS=12345678-9,INGRESO_IGNORAR_CONTRATO=true,DRY_RUN=true
+```
+
+RUTs aceptados en `INGRESO_RUTS` (CSV): cuerpo `12345678`, con guión `12345678-9`,
+o DV pegado `123456789` → se normalizan a cuerpo.
 
 Documentos vigentes del trabajador: **misma navegación/XPaths** que
 liquidaciones/pagos (`llegar_a_cargar_plantillas` / `liquidaciones.*`); solo
@@ -110,8 +144,12 @@ python run_flujo.py cedulas_identidad
 - Libro asistencia: `storage.objectViewer` (o similar) en el bucket de documentos
 - Ingreso: BigQuery Data Viewer / Job User en `worldwide-470917.cr_reportes`
 
-**Ingreso — pipeline:** listado SCL → BQ/CR (asistencia + contratos + faena ≤1 mes) →
-plantilla vacía fresca → rellenar → validar → carga masiva.
+**Ingreso — pipeline (job programado):** listado SCL → BQ/CR (asistencia + contratos +
+faena ≤1 mes + Walmart fantasia) → plantilla vacía fresca → rellenar → validar →
+carga masiva. Sin `INGRESO_RUTS` el comportamiento no cambia.
+
+**Ingreso — on-demand:** ver sección anterior. Merge a `main` redeploya **todos**
+los jobs existentes (imagen nueva) **más** crea/actualiza el job manual.
 
 ## Ramos CLI locales
 
