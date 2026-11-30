@@ -28,11 +28,16 @@ from typing import Any
 
 from openpyxl import load_workbook
 
-from bq_asistencia import consultar_primera_asistencia, corte_ingreso_faena
-from bq_empleados import consultar_empleados_activos
+from bq_asistencia import (
+    consultar_primera_asistencia,
+    consultar_primera_asistencia_desde_contrato,
+    corte_ingreso_faena,
+)
+from bq_empleados import consultar_empleados_activos, consultar_empleados_por_ruts
 from config import DOWNLOAD_DIR
 from cr_contratos import TOKEN_CR_CONTRATOS, _consulta_cr_json
 from gcs_docs import rut_cuerpo
+from ingreso_on_demand import resolver_fecha_ingreso_faena
 
 logger = logging.getLogger(__name__)
 
@@ -316,11 +321,23 @@ def construir_filas(
     *,
     plantilla: Path,
     ruts: list[str],
+    on_demand: bool = False,
 ) -> tuple[list[dict[str, Any]], list[str]]:
+    """
+    Arma filas de la plantilla de ingreso.
+
+    ``on_demand=True``: no aplica corte faena antigua ni exige marca de
+    asistencia; resuelve ``fecha_ingreso_faena`` con
+    :func:`ingreso_on_demand.resolver_fecha_ingreso_faena` y busca empleados
+    por RUT sin filtro Walmart (el caller ya filtró Activo / SCL / contrato).
+    """
     cats = _catalogos_desde_plantilla(plantilla)
     walmart = _load_walmart_dict()
     cr_by_rut = _fetch_cr_rows_by_rut()
-    empleados = {e.rut_cuerpo: e for e in consultar_empleados_activos()}
+    if on_demand:
+        empleados = consultar_empleados_por_ruts(ruts)
+    else:
+        empleados = {e.rut_cuerpo: e for e in consultar_empleados_activos()}
 
     filas: list[dict[str, Any]] = []
     excluidos: list[str] = []
@@ -330,28 +347,44 @@ def construir_filas(
         emp = empleados.get(cuerpo)
         cr = cr_by_rut.get(cuerpo)
         if not emp:
-            excluidos.append(f"{cuerpo}: no está en BQ activos Walmart")
+            motivo = (
+                "dato faltante empleado BQ"
+                if on_demand
+                else "no está en BQ activos Walmart"
+            )
+            excluidos.append(f"{cuerpo}: {motivo}")
+            continue
+        if on_demand and str(emp.estado or "").strip().lower() != "activo":
+            excluidos.append(f"{cuerpo}: no activo")
             continue
         if not cr:
-            excluidos.append(f"{cuerpo}: no está en reporte CR contratos")
+            excluidos.append(
+                f"{cuerpo}: dato faltante reporte CR contratos"
+                if on_demand
+                else f"{cuerpo}: no está en reporte CR contratos"
+            )
             continue
 
         afp_id = _map_afp(cr.get("AFP"), cr.get("PENSIONADO"), cr.get("Régimen de Pensiones"))
         if afp_id is None:
             excluidos.append(
-                f"{cuerpo}: SIN AFP sin régimen pensionado ni PENSIONADO=SI (excluido)"
+                f"{cuerpo}: dato faltante AFP "
+                "(SIN AFP sin régimen pensionado ni PENSIONADO=SI)"
             )
             continue
 
         scl_faena = walmart.get(_norm(emp.instalacion))
         if not scl_faena:
-            excluidos.append(f"{cuerpo}: instalación sin mapeo: {emp.instalacion}")
+            excluidos.append(
+                f"{cuerpo}: instalación sin faena mapeada: {emp.instalacion}"
+            )
             continue
         faena_id = cats["faenas"].get(_norm(scl_faena))
         servicio_id = cats["servicios"].get(_norm(scl_faena))
         if not faena_id or not servicio_id:
             excluidos.append(
-                f"{cuerpo}: faena SCL '{scl_faena}' no está en catálogo plantilla"
+                f"{cuerpo}: dato faltante faena SCL '{scl_faena}' "
+                "no está en catálogo plantilla"
             )
             continue
 
@@ -376,10 +409,11 @@ def construir_filas(
 
     primera_asis = consultar_primera_asistencia(ruts=cuerpos)
     corte_faena = corte_ingreso_faena()
-    logger.info(
-        "Corte ingreso faena: >= %s (excluye 1ª asistencia más antigua)",
-        corte_faena.isoformat(),
-    )
+    if not on_demand:
+        logger.info(
+            "Corte ingreso faena: >= %s (excluye 1ª asistencia más antigua)",
+            corte_faena.isoformat(),
+        )
 
     client = _cliente()
     job = bigquery.QueryJobConfig(
@@ -403,6 +437,26 @@ def construir_filas(
         for r in client.query(sql, job_config=job).result()
     }
 
+    # Fechas de inicio contrato para resolver ingreso-faena on-demand / sin marcas
+    fecha_inicio_por_rut: dict[str, date] = {}
+    for item in filas:
+        emp = item["_emp"]
+        extra = bq_extra.get(emp.rut_cuerpo, {})
+        raw_ing = extra.get("fecha_de_ingreso") or emp.fecha_de_ingreso
+        parsed = _parse_fecha_cr(raw_ing)
+        if parsed:
+            try:
+                fecha_inicio_por_rut[emp.rut_cuerpo] = date.fromisoformat(parsed)
+            except ValueError:
+                pass
+
+    primera_desde_contrato: dict[str, date] = {}
+    if on_demand or any(c not in primera_asis for c in cuerpos):
+        primera_desde_contrato = consultar_primera_asistencia_desde_contrato(
+            ruts=cuerpos,
+            fecha_inicio_por_rut=fecha_inicio_por_rut,
+        )
+
     out_rows: list[dict[str, Any]] = []
     for item in filas:
         emp = item["_emp"]
@@ -411,29 +465,52 @@ def construir_filas(
         comuna_id = _map_comuna(extra.get("comuna") or "", cats["comunas"])
         if not comuna_id:
             excluidos.append(
-                f"{emp.rut_cuerpo}: comuna sin mapeo: {extra.get('comuna')}"
+                f"{emp.rut_cuerpo}: dato faltante comuna: {extra.get('comuna')}"
             )
             continue
         jornada_id = _map_jornada(extra.get("jornada") or "", cats["jornadas"])
         if not jornada_id:
             excluidos.append(
-                f"{emp.rut_cuerpo}: jornada sin mapeo: {extra.get('jornada')}"
+                f"{emp.rut_cuerpo}: dato faltante jornada: {extra.get('jornada')}"
             )
             continue
 
         rut_fmt = str(extra.get("rut_dv") or emp.rut_dv or emp.rut_cuerpo).strip()
-        fecha_ing = _parse_fecha_cr(extra.get("fecha_de_ingreso"))
+        fecha_ing = _parse_fecha_cr(
+            extra.get("fecha_de_ingreso") or emp.fecha_de_ingreso
+        )
         primera = primera_asis.get(emp.rut_cuerpo)
-        if not primera:
-            excluidos.append(f"{emp.rut_cuerpo}: sin primera marca de asistencia en BQ")
-            continue
-        if primera < corte_faena:
-            excluidos.append(
-                f"{emp.rut_cuerpo}: ingreso_faena {primera.isoformat()} "
-                f"anterior a corte {corte_faena.isoformat()} (>1 mes)"
+        desde_cto = primera_desde_contrato.get(emp.rut_cuerpo)
+
+        usar_sensible = on_demand or primera is None
+        if usar_sensible:
+            fecha_faena, criterio = resolver_fecha_ingreso_faena(
+                fecha_inicio_contrato=fecha_ing,
+                primera_asistencia_absoluta=primera,
+                primera_asistencia_desde_contrato=desde_cto,
+                on_demand=True,
             )
-            continue
-        fecha_faena = primera.isoformat()
+            if not fecha_faena:
+                excluidos.append(
+                    f"{emp.rut_cuerpo}: dato faltante fecha_ingreso_faena "
+                    f"({criterio})"
+                )
+                continue
+            logger.info(
+                "fecha_ingreso_faena RUT %s = %s (%s)",
+                emp.rut_cuerpo,
+                fecha_faena,
+                criterio,
+            )
+        else:
+            if primera < corte_faena:
+                excluidos.append(
+                    f"{emp.rut_cuerpo}: ingreso_faena {primera.isoformat()} "
+                    f"anterior a corte {corte_faena.isoformat()} (>1 mes)"
+                )
+                continue
+            fecha_faena = primera.isoformat()
+
         contratotipo = _map_contratotipo(cr.get("TIPO CONTRATO"))
         fecha_fin = ""
         if contratotipo == 1:
@@ -441,7 +518,9 @@ def construir_filas(
 
         genero = SEXO_MAP.get(_norm(cr.get("SEXO")))
         if not genero:
-            excluidos.append(f"{emp.rut_cuerpo}: sexo sin mapeo: {cr.get('SEXO')}")
+            excluidos.append(
+                f"{emp.rut_cuerpo}: dato faltante sexo: {cr.get('SEXO')}"
+            )
             continue
 
         row = {
@@ -475,6 +554,7 @@ def construir_filas(
             "fecha_ingreso_faena": fecha_faena,
             "servicio_id": item["_servicio_id"],
             "faena_id": item["_faena_id"],
+            "_scl_faena": item["_scl_faena"],
         }
         out_rows.append(row)
 

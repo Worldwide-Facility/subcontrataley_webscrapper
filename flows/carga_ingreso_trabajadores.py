@@ -114,6 +114,151 @@ def _validacion_ok(driver) -> bool:
     return False
 
 
+def _texto_validacion_portal(driver, *, max_chars: int = 2000) -> str:
+    """Texto visible de la página de validación, recortado para Cloud Logging."""
+    try:
+        body = driver.find_element(By.TAG_NAME, "body").text or ""
+    except Exception as exc:
+        return f"(no se pudo leer body: {exc})"
+    texto = re.sub(r"[ \t]+\n", "\n", body).strip()
+    texto = re.sub(r"\n{3,}", "\n\n", texto)
+    if len(texto) > max_chars:
+        return texto[:max_chars] + f"… [truncado, total={len(texto)} chars]"
+    return texto
+
+
+def _filas_desde_xlsx_errores(path: Path, *, max_filas: int = 50) -> list[str]:
+    """Serializa filas de un Excel/CSV de errores del portal (best-effort)."""
+    out: list[str] = []
+    try:
+        from openpyxl import load_workbook
+
+        wb = load_workbook(path, data_only=True, read_only=True)
+        ws = wb.active
+        for i, row in enumerate(ws.iter_rows(values_only=True)):
+            if i >= max_filas:
+                out.append(f"… (+filas omitidas, límite={max_filas})")
+                break
+            vals = ["" if c is None else str(c).strip() for c in row]
+            if not any(vals):
+                continue
+            out.append(" | ".join(vals))
+        wb.close()
+        return out
+    except Exception:
+        pass
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+        for i, line in enumerate(text.splitlines()):
+            if i >= max_filas:
+                out.append(f"… (+filas omitidas, límite={max_filas})")
+                break
+            if line.strip():
+                out.append(line.strip())
+        return out
+    except Exception as exc:
+        return [f"(no se pudo leer archivo de errores {path.name}: {exc})"]
+
+
+def _buscar_y_loguear_archivo_errores(driver) -> None:
+    """
+    Si el portal ofrece un link/archivo de errores post-validación, intenta
+    descargarlo y loguear sus filas (diagnóstico en Cloud Logging).
+    """
+    from config import DOWNLOAD_DIR
+
+    candidatos_xpath = [
+        "//a[contains(translate(., 'ERRORES', 'errores'), 'error')]",
+        "//a[contains(translate(@href, 'ERRORES', 'errores'), 'error')]",
+        "//a[contains(@href, '.xlsx') or contains(@href, '.xls') or contains(@href, '.csv')]",
+        "//*[contains(@id,'error') or contains(@class,'error')]//a",
+        "//button[contains(translate(., 'ERRORES', 'errores'), 'error')]",
+    ]
+    before = {p.resolve() for p in DOWNLOAD_DIR.glob("*") if p.is_file()}
+    clicked = False
+    for xp in candidatos_xpath:
+        try:
+            els = driver.find_elements(By.XPATH, xp)
+        except Exception:
+            continue
+        for el in els:
+            try:
+                texto = (el.text or el.get_attribute("href") or "").strip()
+                if not texto:
+                    continue
+                # Evitar el botón de validar / carga masiva
+                low = texto.lower()
+                if "validar" in low or "carga masiva" in low:
+                    continue
+                logger.info("Intentando descargar archivo/listado de errores: %s", texto[:200])
+                el.click()
+                clicked = True
+                time.sleep(2.5)
+                break
+            except Exception:
+                continue
+        if clicked:
+            break
+    if not clicked:
+        # Tablas de error embebidas en la página
+        try:
+            tables = driver.find_elements(By.XPATH, "//table")
+            for ti, table in enumerate(tables[:3]):
+                rows = table.find_elements(By.XPATH, ".//tr")
+                if len(rows) < 2:
+                    continue
+                logger.error(
+                    "Tabla portal (#%s) posible listado de errores (%s filas):",
+                    ti,
+                    len(rows),
+                )
+                for ri, tr in enumerate(rows[:40]):
+                    cells = [
+                        c.text.strip()
+                        for c in tr.find_elements(By.XPATH, "./th|./td")
+                    ]
+                    if any(cells):
+                        logger.error("  fila %s: %s", ri, " | ".join(cells)[:500])
+        except Exception as exc:
+            logger.info("Sin tabla/archivo de errores parseable: %s", exc)
+        return
+
+    after = [
+        p
+        for p in DOWNLOAD_DIR.glob("*")
+        if p.is_file() and p.resolve() not in before
+    ]
+    after.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    if not after:
+        logger.warning(
+            "Se hizo click en link de errores pero no apareció archivo nuevo en %s",
+            DOWNLOAD_DIR,
+        )
+        return
+    path = after[0]
+    logger.error("Archivo de errores del portal: %s", path.name)
+    for linea in _filas_desde_xlsx_errores(path):
+        logger.error("  error_row: %s", linea[:500])
+
+
+def loguear_errores_validacion(driver) -> str:
+    """
+    Loguea el texto de error de validación del portal y, si existe, el
+    archivo/listado de errores. Devuelve el texto recortado (para el raise).
+    """
+    texto = _texto_validacion_portal(driver)
+    logger.error(
+        "Validación portal con errores — texto página (%s chars):\n%s",
+        len(texto),
+        texto,
+    )
+    try:
+        _buscar_y_loguear_archivo_errores(driver)
+    except Exception as exc:
+        logger.warning("No se pudo extraer archivo/listado de errores: %s", exc)
+    return texto
+
+
 def _aceptar_alerta_si_hay(driver) -> str | None:
     try:
         alert = driver.switch_to.alert
@@ -352,9 +497,10 @@ def ejecutar(
 
     if not _validacion_ok(driver):
         screenshot(driver, "ingreso_validacion_con_errores.png")
+        detalle = loguear_errores_validacion(driver)
         raise RuntimeError(
             "Validación con errores (no se dispara Carga Masiva). "
-            "Revisá debug/ingreso_despues_enviar.png"
+            f"Detalle portal: {detalle[:500]}"
         )
 
     logger.info("Validación OK (0 errores). Realizar Carga Masiva…")
