@@ -21,7 +21,7 @@ import re
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
-from typing import Iterable
+from typing import Iterable, TypeVar
 
 from google.cloud import storage
 
@@ -31,6 +31,13 @@ from config import GCS_BUCKET_NAME, GCS_CREDENTIALS_PATH
 logger = logging.getLogger(__name__)
 
 RAIZ_TRABAJADORES = "Trabajadores"
+
+# Certificado Curso de Guardia (portal OS10 o SPD): layout anidado, no vigente plano.
+# Fuente ControlRoll → GCS: Trabajadores/{rut}/Certificado/{SPD|OS10}/*.pdf
+# Preferencia por RUT: SPD primero; solo si no hay SPD se usa OS10.
+TIPO_CERTIFICADO_OS10 = "CertificadoOS10"
+CERTIFICADO_OS10_CARPETA = "Certificado"
+CERTIFICADO_OS10_PREFERENCIA: tuple[str, ...] = ("SPD", "OS10")
 
 # Tipos personales que Subcontrataley lee desde Trabajadores/{rut}/...
 TIPOS_PERSONALES_SCL = frozenset(
@@ -70,6 +77,42 @@ def es_pdf_vigente(ruta: str, tipo: str) -> bool:
     if not partes[3].lower().endswith(".pdf"):
         return False
     return _RUT_CARPETA_RE.match(partes[1].strip()) is not None
+
+
+def es_pdf_certificado_os10(ruta: str, variante: str) -> bool:
+    """
+    True si la ruta es
+    Trabajadores/{rut}/Certificado/{SPD|OS10}/{archivo}.pdf (cinco segmentos).
+    """
+    partes = [p for p in str(ruta).strip("/").split("/") if p]
+    if len(partes) != 5:
+        return False
+    if (
+        partes[0] != RAIZ_TRABAJADORES
+        or partes[2] != CERTIFICADO_OS10_CARPETA
+        or partes[3] != variante
+    ):
+        return False
+    if not partes[4].lower().endswith(".pdf"):
+        return False
+    return _RUT_CARPETA_RE.match(partes[1].strip()) is not None
+
+
+_TCert = TypeVar("_TCert")
+
+
+def seleccionar_certificado_os10_por_rut(
+    docs_spd: dict[str, _TCert],
+    docs_os10: dict[str, _TCert],
+) -> dict[str, _TCert]:
+    """
+    Por RUT: preferir certificado SPD; si no hay, usar OS10.
+    RUTs sin ninguno quedan fuera del dict (caller los reporta como faltantes).
+    """
+    out = dict(docs_spd)
+    for rut, doc in docs_os10.items():
+        out.setdefault(rut, doc)
+    return out
 
 
 @dataclass
@@ -382,6 +425,108 @@ def indice_por_rut(docs: Iterable[DocGCS]) -> dict[str, DocGCS]:
     return out
 
 
+def listar_docs_certificado_os10(
+    *,
+    variante: str,
+    bucket_name: str | None = None,
+) -> list[DocGCS]:
+    """
+    Lista PDFs de Trabajadores/{rut}/Certificado/{variante}/*.pdf.
+    `variante` ∈ CERTIFICADO_OS10_PREFERENCIA (SPD | OS10).
+    """
+    if variante not in CERTIFICADO_OS10_PREFERENCIA:
+        raise ValueError(
+            f"Variante certificado OS10 inválida: {variante!r}. "
+            f"Válidas: {CERTIFICADO_OS10_PREFERENCIA}"
+        )
+    bucket_name = bucket_name or GCS_BUCKET_NAME
+    client = _cliente()
+    bucket = client.bucket(bucket_name)
+    glob_pat = (
+        f"{RAIZ_TRABAJADORES}/**/{CERTIFICADO_OS10_CARPETA}/{variante}/*.pdf"
+    )
+    needle = f"/{CERTIFICADO_OS10_CARPETA}/{variante}/"
+    por_ruta: dict[str, DocGCS] = {}
+
+    def _add_blob(blob_name: str) -> None:
+        if blob_name.endswith("/") or not blob_name.lower().endswith(".pdf"):
+            return
+        if not es_pdf_certificado_os10(blob_name, variante):
+            return
+        if needle not in f"/{blob_name}":
+            return
+        if blob_name in por_ruta:
+            return
+        nombre = blob_name.rsplit("/", 1)[-1]
+        cuerpo = _rut_cuerpo_de_blob(blob_name, nombre)
+        if not cuerpo:
+            return
+        por_ruta[blob_name] = DocGCS(
+            nombre=nombre,
+            ruta_gcs=blob_name,
+            rut_cuerpo=cuerpo,
+            tipo=TIPO_CERTIFICADO_OS10,
+        )
+
+    logger.info(
+        "GCS list gs://%s match_glob=%s [certificado_%s]",
+        bucket_name,
+        glob_pat,
+        variante.lower(),
+    )
+    try:
+        for blob in bucket.list_blobs(match_glob=glob_pat):
+            _add_blob(blob.name)
+    except Exception as exc:
+        logger.warning("match_glob falló (%s): %s", glob_pat, exc)
+
+    if not por_ruta:
+        logger.warning(
+            "GCS match_glob vacío para Certificado/%s; fallback prefix=%s/",
+            variante,
+            RAIZ_TRABAJADORES,
+        )
+        for blob in bucket.list_blobs(prefix=f"{RAIZ_TRABAJADORES}/"):
+            _add_blob(blob.name)
+
+    docs = list(por_ruta.values())
+    docs.sort(key=lambda d: d.ruta_gcs)
+    logger.info(
+        "GCS Certificado/%s → %s archivo(s)",
+        variante,
+        len(docs),
+    )
+    return docs
+
+
+def buscar_certificados_os10(
+    *,
+    bucket_name: str | None = None,
+) -> dict[str, DocGCS]:
+    """
+    Índice RUT → certificado para el portal OS10/SPD.
+    Preferencia: SPD; fallback OS10. Sin archivo → RUT ausente (no falla).
+    """
+    por_variante: dict[str, dict[str, DocGCS]] = {}
+    for variante in CERTIFICADO_OS10_PREFERENCIA:
+        por_variante[variante] = indice_por_rut(
+            listar_docs_certificado_os10(
+                variante=variante, bucket_name=bucket_name
+            )
+        )
+    idx = seleccionar_certificado_os10_por_rut(
+        por_variante["SPD"], por_variante["OS10"]
+    )
+    logger.info(
+        "Certificado OS10/SPD: spd=%s os10=%s seleccionados=%s "
+        "(preferencia SPD → OS10)",
+        len(por_variante["SPD"]),
+        len(por_variante["OS10"]),
+        len(idx),
+    )
+    return idx
+
+
 def buscar_docs_tipo(
     tipo_gcs: str,
     *,
@@ -390,6 +535,8 @@ def buscar_docs_tipo(
     referencia: date | None = None,
 ) -> tuple[dict[str, DocGCS], str]:
     """Índice RUT → doc para un tipo GCS."""
+    if tipo_gcs == TIPO_CERTIFICADO_OS10 and layout == "vigente":
+        return buscar_certificados_os10(), "vigente"
     if layout == "vigente":
         docs = listar_docs_periodo(tipo_gcs, "vigente", layout="vigente")
         return indice_por_rut(docs), "vigente"

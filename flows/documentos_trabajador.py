@@ -5,7 +5,7 @@ Navegación y XPaths: idénticos a liquidaciones/pagos (`llegar_a_cargar_plantil
 Única diferencia: opción del select Documento = `nombre_ui` exacto (15 tipos).
 
 Metadato `NivelCarga.PERSONA` (1 PDF por RUT). Origen de archivos desacoplado
-vía proveedor (local|gcs provisional; definitivo pendiente).
+vía proveedor (local|gcs). Certificado OS10: SPD primero, fallback OS10.
 """
 
 from __future__ import annotations

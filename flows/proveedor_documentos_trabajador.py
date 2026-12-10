@@ -1,16 +1,18 @@
 """Proveedor de archivos para documentos vigentes del trabajador.
 
-El ORIGEN definitivo de los PDFs aún no está cerrado (Diego). Esta capa
-desacopla el flujo de carga masiva de cualquier ruta concreta.
+Esta capa desacopla el flujo de carga masiva de cualquier ruta concreta.
 
 Selección por env:
   DOCUMENTOS_TRABAJADOR_FUENTE=local|gcs   (default: local)
   DOCUMENTOS_TRABAJADOR_LOCAL_ROOT=...    (obligatorio si fuente=local)
 
-Convenciones PROVISIONALES (solo para armar/probar la base; no son el layout final):
-  - local: {LOCAL_ROOT}/{tipo_clave}/*.pdf  con RUT (7-8 dígitos) al inicio del nombre
-  - gcs:   reutiliza el helper vigente existente de gcs_docs (layout='vigente')
-           como stub temporal; la ruta canónica queda pendiente
+Layouts:
+  - local (mayoría): {LOCAL_ROOT}/{tipo_clave}/*.pdf  con RUT al inicio del nombre
+  - local CertificadoOS10: {LOCAL_ROOT}/Certificado/{SPD|OS10}/*.pdf
+    (misma preferencia SPD → OS10 que GCS)
+  - gcs (mayoría): layout vigente Trabajadores/{rut}/{tipo}/*.pdf
+  - gcs CertificadoOS10: Trabajadores/{rut}/Certificado/{SPD|OS10}/*.pdf
+    (preferencia SPD; fallback OS10; sin archivo → RUT faltante)
 """
 
 from __future__ import annotations
@@ -23,7 +25,16 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
-from gcs_docs import DocGCS, buscar_docs_tipo, descargar_docs, rut_cuerpo
+from gcs_docs import (
+    CERTIFICADO_OS10_CARPETA,
+    CERTIFICADO_OS10_PREFERENCIA,
+    DocGCS,
+    TIPO_CERTIFICADO_OS10,
+    buscar_docs_tipo,
+    descargar_docs,
+    rut_cuerpo,
+    seleccionar_certificado_os10_por_rut,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -65,43 +76,34 @@ def proveedor_desde_env(
     env_fuente: str = "DOCUMENTOS_TRABAJADOR_FUENTE",
     env_local_root: str = "DOCUMENTOS_TRABAJADOR_LOCAL_ROOT",
 ) -> ProveedorArchivosTrabajador:
-    """Factory configurable. Origen definitivo: pendiente."""
+    """Factory configurable (local|gcs)."""
     fuente = fuente_desde_env(env_fuente)
     if fuente == "local":
         root = (os.environ.get(env_local_root) or "").strip()
         if not root:
             raise ValueError(
-                f"DOCUMENTOS_TRABAJADOR_FUENTE=local requiere {env_local_root}. "
-                "El layout de carpetas es provisional; el origen definitivo está pendiente."
+                f"DOCUMENTOS_TRABAJADOR_FUENTE=local requiere {env_local_root}."
             )
         return ProveedorLocal(Path(root))
     if fuente == "gcs":
-        logger.warning(
-            "Proveedor GCS de documentos trabajador es PROVISIONAL "
-            "(layout vigente de gcs_docs). Origen definitivo pendiente."
-        )
-        return ProveedorGcsProvisional()
+        return ProveedorGcs()
     raise ValueError(
         f"DOCUMENTOS_TRABAJADOR_FUENTE inválida: {fuente!r} (use local|gcs)"
     )
 
 
 class ProveedorLocal:
-    """Carpeta local provisional: {root}/{tipo_clave}/*.pdf."""
+    """Carpeta local: {root}/{tipo_clave}/*.pdf (OS10: Certificado/SPD|OS10)."""
 
     nombre = "local"
 
     def __init__(self, root: Path) -> None:
         self.root = Path(root).resolve()
 
-    def indice_por_rut(self, tipo_clave: str) -> dict[str, ArchivoDocumento]:
-        carpeta = self.root / tipo_clave
+    def _indice_carpeta(
+        self, carpeta: Path, tipo_clave: str
+    ) -> dict[str, ArchivoDocumento]:
         if not carpeta.is_dir():
-            logger.warning(
-                "[proveedor-local] No existe carpeta provisional %s "
-                "(origen definitivo pendiente)",
-                carpeta,
-            )
             return {}
         out: dict[str, ArchivoDocumento] = {}
         for pdf in sorted(carpeta.glob("*.pdf")):
@@ -119,8 +121,39 @@ class ProveedorLocal:
                 ref=str(pdf),
                 tipo=tipo_clave,
             )
-            # Si hay varios, gana el primero ordenado (provisional)
             out.setdefault(cuerpo, arch)
+        return out
+
+    def _indice_certificado_os10(self) -> dict[str, ArchivoDocumento]:
+        base = self.root / CERTIFICADO_OS10_CARPETA
+        por_variante = {
+            v: self._indice_carpeta(base / v, TIPO_CERTIFICADO_OS10)
+            for v in CERTIFICADO_OS10_PREFERENCIA
+        }
+        out = seleccionar_certificado_os10_por_rut(
+            por_variante["SPD"], por_variante["OS10"]
+        )
+        logger.info(
+            "[proveedor-local] tipo=%s | root=%s | spd=%s os10=%s seleccionados=%s",
+            TIPO_CERTIFICADO_OS10,
+            base,
+            len(por_variante["SPD"]),
+            len(por_variante["OS10"]),
+            len(out),
+        )
+        return out
+
+    def indice_por_rut(self, tipo_clave: str) -> dict[str, ArchivoDocumento]:
+        if tipo_clave == TIPO_CERTIFICADO_OS10:
+            return self._indice_certificado_os10()
+        carpeta = self.root / tipo_clave
+        if not carpeta.is_dir():
+            logger.warning(
+                "[proveedor-local] No existe carpeta %s",
+                carpeta,
+            )
+            return {}
+        out = self._indice_carpeta(carpeta, tipo_clave)
         logger.info(
             "[proveedor-local] tipo=%s | root=%s | ruts=%s",
             tipo_clave,
@@ -148,8 +181,8 @@ class ProveedorLocal:
         return paths
 
 
-class ProveedorGcsProvisional:
-    """Stub GCS: usa layout='vigente' de gcs_docs. Rutas finales PENDING."""
+class ProveedorGcs:
+    """GCS: layout vigente; CertificadoOS10 usa Certificado/SPD|OS10."""
 
     nombre = "gcs"
 
@@ -165,7 +198,7 @@ class ProveedorGcsProvisional:
             for rut, doc in docs_idx.items()
         }
         logger.info(
-            "[proveedor-gcs-provisional] tipo=%s | ruts=%s (layout vigente; pendiente)",
+            "[proveedor-gcs] tipo=%s | ruts=%s",
             tipo_clave,
             len(out),
         )
@@ -184,3 +217,7 @@ class ProveedorGcsProvisional:
             for a in archivos
         ]
         return descargar_docs(docs, staging)
+
+
+# Alias retrocompatible (imports/tests antiguos)
+ProveedorGcsProvisional = ProveedorGcs
