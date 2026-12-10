@@ -48,8 +48,7 @@ def main() -> int:
     logger.info("DRY_RUN=%s (true = no sube archivos ni confirma cargas)", DRY_RUN)
     logger.info("Usuario portal: %s", mascarar(user))
     logger.info(
-        "Documentos a cargar: %s | origen de archivos PENDIENTE "
-        "(proveedor provisional=%s)",
+        "Documentos a cargar: %s | proveedor=%s",
         [d.clave for d in docs],
         fuente,
     )
